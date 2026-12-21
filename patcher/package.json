@@ -5,8 +5,8 @@
   "type": "module",
   "packageManager": "pnpm@9.15.0",
   "scripts": {
-    "dev": "node -e \"require('fs').mkdirSync('public',{recursive:true}); require('fs').copyFileSync('diff.json','public/diff.json')\" && vite",
-    "build": "node -e \"require('fs').mkdirSync('public',{recursive:true}); require('fs').copyFileSync('diff.json','public/diff.json')\" && vite build",
+    "dev": "node -e \"const fs=require('fs');fs.mkdirSync('public',{recursive:true});for(const f of ['diff.json','diff-rev1.json'])fs.copyFileSync(f,'public/'+f)\" && vite",
+    "build": "node -e \"const fs=require('fs');fs.mkdirSync('public',{recursive:true});for(const f of ['diff.json','diff-rev1.json'])fs.copyFileSync(f,'public/'+f)\" && vite build",
     "preview": "vite preview"
   },
   "dependencies": {

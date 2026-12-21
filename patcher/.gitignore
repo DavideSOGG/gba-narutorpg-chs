@@ -3,3 +3,4 @@ dist
 *.local
 # 补丁数据以 patcher/diff.json 为准，构建时复制到 public
 public/diff.json
+public/diff-rev1.json

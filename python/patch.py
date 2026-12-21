@@ -1,332 +1,477 @@
+"""Build a Simplified Chinese GBA ROM for supported Naruto RPG releases."""
+
+from __future__ import annotations
+
+import hashlib
 import importlib.util
 import json
-import shutil
 import struct
+import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import click
-import sys
+
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 PYTHON_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-if str(PYTHON_DIR) not in sys.path:
-    sys.path.insert(0, str(PYTHON_DIR))
+for _module_dir in (SCRIPT_DIR, PYTHON_DIR):
+    if str(_module_dir) not in sys.path:
+        sys.path.insert(0, str(_module_dir))
+
+from rom_profiles import (  # noqa: E402
+    AUTO,
+    GLYPH_BYTES_8X16,
+    GLYPH_BYTES_8X8,
+    MAPPING_ENTRY_BYTES,
+    PROFILES,
+    REV0,
+    REV1,
+    RomProfile,
+    UnsupportedRomError,
+    apply_memory_patches,
+    build_memory_patches,
+    load_json_prepatch,
+    parse_offset,
+    prepare_translations,
+    profile_capacity,
+    resolve_profile,
+    validate_text_bank,
+)
 
 TRANSLATIONS_FILE_PATH = SCRIPT_DIR / "translate" / "translations.json"
 PREPATCH_FILE_PATH = PYTHON_DIR / "prepatch.json"
-LAST_MAPPING_OFFSET_8x16 = 0xE5B0
-LAST_MAPPING_OFFSET_8x8 = 0x97bd
-LAST_FONT_OFFSET_8x16 = 0x300
-LAST_FONT_OFFSET_8x8 = 0xE0
-ENTRY_MAPPING_8x8 = 0x0061639C
-ENTRY_MAPPING_8x16 = 0x004EB6CC
-ENTRY_FONT_8x8 = 0x004B4900
-ENTRY_FONT_8x16 = 0x00508900
-LAST_8x8_COUNT = 0xCA
-LAST_8x16_COUNT = 0x2BB
-ENTRY_8x8_COUNT = 0x00616058
-ENTRY_8x16_COUNT = 0x004EAB04
 
-# 每字字节数：8x8 = 32 (0x20)，8x16 = 64 (0x40)
-BYTES_PER_CHAR_8x8 = 0x20
-BYTES_PER_CHAR_8x16 = 0x40
+FULL_WIDTH_SPACE = "\u3000"
+# 半角/全角空格与文本保护标记 "@" 在 ROM 中都使用 Shift-JIS 的 0x8140。
+SPACE_ROM_BYTES = bytes([0x81, 0x40])
+MARKER_CHAR = "@"
 
 
 def _load_font_module(name: str, filename: str):
-  spec = importlib.util.spec_from_file_location(name, PYTHON_DIR / "debug" / filename)
-  mod = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(mod)
-  return mod
+    spec = importlib.util.spec_from_file_location(name, PYTHON_DIR / "debug" / filename)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载字体模块：{filename}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def _render_8x8(chars: list[str], font_path_8x8: str | Path) -> bytes:
-  mod = _load_font_module("font_8x8", "8x8_font.py")
-  import freetype
-  face = freetype.Face(str(font_path_8x8))
-  out = bytearray()
-  for ch in chars:
-    px, w, h = mod.ft_render_mono(face, ch, px_size=8)
-    tile = mod.px_to_tile_8x8(px, w, h)
-    out += mod.tile01_to_gba4bpp(tile)
-  return bytes(out)
+def _render_glyph(
+    render: Callable[[Any, str], tuple[list[list[int]], int, int]],
+    primary: Any,
+    fallback: Any | None,
+    char: str,
+    label: str,
+) -> tuple[list[list[int]], int, int]:
+    faces = [primary]
+    if fallback is not None:
+        faces.append(fallback)
+    for face in faces:
+        if face.get_char_index(ord(char)) == 0:
+            continue
+        px, w, h = render(face, char)
+        if w > 0 and h > 0:
+            return px, w, h
+    raise ValueError(f"{label} 主字体与回退字体都没有可用字形：{char!r} (U+{ord(char):04X})")
+
+
+def _render_8x8(
+    chars: list[str],
+    font_path_8x8: str | Path,
+    fallback_font_path: str | Path | None = None,
+) -> bytes:
+    mod = _load_font_module("font_8x8", "8x8_font.py")
+    import freetype
+
+    primary = freetype.Face(str(font_path_8x8))
+    fallback = freetype.Face(str(fallback_font_path)) if fallback_font_path else None
+
+    def render(face: Any, char: str) -> tuple[list[list[int]], int, int]:
+        return mod.ft_render_mono(face, char, px_size=8)
+
+    out = bytearray()
+    for char in chars:
+        px, w, h = _render_glyph(render, primary, fallback, char, "8x8")
+        tile = mod.px_to_tile_8x8(px, w, h)
+        out += mod.tile01_to_gba4bpp(tile)
+    return bytes(out)
 
 
 def _render_8x16(
-  chars: list[str],
-  font_path_8x16: str | Path,
-  scale_8x16_mode: str = "none",
+    chars: list[str],
+    font_path_8x16: str | Path,
+    scale_8x16_mode: str = "none",
+    fallback_font_path: str | Path | None = None,
 ) -> bytes:
-  """
-  渲染 8x16 字模。scale_8x16_mode: "none" 直接 16px；"scale" 用 12px 渲染再缩放到 8x16；"pad" 用 12px 渲染再填充到 8x16。
-  """
-  mod = _load_font_module("font_8x16", "8x16_font.py")
-  import freetype
-  face = freetype.Face(str(font_path_8x16))
-  out = bytearray()
-  use_8x12 = scale_8x16_mode in ("scale", "pad")
-  for ch in chars:
-    if use_8x12:
-      px, w, h = mod.ft_render_mono(face, ch, cell_size=(8, 12))
-      g8x12 = mod.blit_center(px, w, h, 8, 12)
-      g8x16 = mod.scale_8x12_to_8x16(g8x12) if scale_8x16_mode == "scale" else mod.pad_8x12_to_8x16(g8x12)
-    else:
-      px, w, h = mod.ft_render_mono(face, ch, px_size=16)
-      canvas16 = mod.blit_center(px, w, h, 16, 16)
-      g8x16 = mod.compress_16w_to_8w(canvas16, mode="or")
-    out += mod.glyph8x16_to_gba4bpp(g8x16)
-  return bytes(out)
+    """渲染 8x16 字模。none=直接 16px；scale=8x12 放大；pad=8x12 居中填充。"""
+    mod = _load_font_module("font_8x16", "8x16_font.py")
+    import freetype
+
+    primary = freetype.Face(str(font_path_8x16))
+    fallback = freetype.Face(str(fallback_font_path)) if fallback_font_path else None
+    use_8x12 = scale_8x16_mode in ("scale", "pad")
+
+    def render(face: Any, char: str) -> tuple[list[list[int]], int, int]:
+        if use_8x12:
+            return mod.ft_render_mono(face, char, cell_size=(8, 12))
+        return mod.ft_render_mono(face, char, px_size=16)
+
+    out = bytearray()
+    for char in chars:
+        px, w, h = _render_glyph(render, primary, fallback, char, "8x16")
+        if use_8x12:
+            glyph_8x12 = mod.blit_center(px, w, h, 8, 12)
+            if scale_8x16_mode == "scale":
+                glyph_8x16 = mod.scale_8x12_to_8x16(glyph_8x12)
+            else:
+                glyph_8x16 = mod.pad_8x12_to_8x16(glyph_8x12)
+        else:
+            canvas_16x16 = mod.blit_center(px, w, h, 16, 16)
+            glyph_8x16 = mod.compress_16w_to_8w(canvas_16x16, mode="or")
+        out += mod.glyph8x16_to_gba4bpp(glyph_8x16)
+    return bytes(out)
+
+
+def _check_region(
+    rom_length: int,
+    offset: int,
+    size: int,
+    label: str,
+) -> None:
+    if offset < 0 or size < 0 or offset + size > rom_length:
+        raise ValueError(
+            f"{label} 超出 ROM 范围：0x{max(offset, 0):X}+0x{max(size, 0):X}"
+        )
 
 
 def inject_fonts(
-    rom_path: str | Path,
+    rom_data: bytearray,
     chars: list[str],
+    profile: RomProfile,
     font_path_8x8: str | Path,
     font_path_8x16: str | Path,
     scale_8x16_mode: str = "none",
+    fallback_font_path: str | Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-  """
-  根据计算出的位置向 ROM 注入 8x8/8x16 字模及 mapping，并返回字符→位置信息的 dict 供后续 ROM 文本使用。
-  - 先按 chars 顺序计算每字的 mapping_key、8x8/8x16 font_entry 等；
-  - 用 font_path_8x8 / font_path_8x16 渲染出字模，从 8x8font_entry / 8x16font_entry 注入；
-  - scale_8x16_mode: "none" | "scale" | "pad"，为 "scale"/"pad" 时 8x16 由 8x12 提取再缩放/填充到 8x16；
-  - 从 ENTRY_MAPPING_8x8 / ENTRY_MAPPING_8x16 注入 [u16 key, u16 val] 小端序；
-  - 返回 { char: { 'mapping_key', '8x16', '8x8', '8x8font_entry', '8x16font_entry' } }。
-  """
-  n = len(chars)
-  # 1) 计算位置 dict（与原先 compute_mapping_offset 一致）
-  mapping: dict[str, dict[str, Any]] = {}
-  for i, char in enumerate(chars):
-    mapping[char] = {
-      "mapping_key": LAST_MAPPING_OFFSET_8x16 + i,
-      "8x16": LAST_FONT_OFFSET_8x16 + i,
-      "8x8": LAST_FONT_OFFSET_8x8 + i,
-      "8x8font_entry": ENTRY_FONT_8x8 + (i * BYTES_PER_CHAR_8x8),
-      "8x16font_entry": ENTRY_FONT_8x16 + (i * BYTES_PER_CHAR_8x16),
-    }
+    """
+    向 ROM 注入 8x8/8x16 字模、扩展 mapping 与字符数，并返回字符位置表。
 
-  # 2) 用 8x8/8x16 字体渲染字模
-  data_8x8 = _render_8x8(chars, font_path_8x8)
-  data_8x16 = _render_8x16(chars, font_path_8x16, scale_8x16_mode=scale_8x16_mode)
+    所有写入先在内存中完成；缺字、容量不足或越界都会在写盘前抛错。
+    """
+    if scale_8x16_mode not in ("none", "scale", "pad"):
+        raise ValueError(f"未知的 8x16 渲染方式：{scale_8x16_mode}")
 
-  rom_path = Path(rom_path)
-  with open(rom_path, "r+b") as f:
-    # 3) 注入 8x8 字模：从 8x8font_entry 起每字 0x20 字节
-    for i in range(n):
-      off = ENTRY_FONT_8x8 + i * BYTES_PER_CHAR_8x8
-      f.seek(off)
-      f.write(data_8x8[i * BYTES_PER_CHAR_8x8 : (i + 1) * BYTES_PER_CHAR_8x8])
+    count = len(chars)
+    capacity = profile_capacity(profile)
+    if count > capacity:
+        raise ValueError(
+            f"需要写入 {count} 个新字模，但 {profile.label} 的空闲区最多容纳 {capacity} 个"
+        )
 
-    # 4) 注入 8x16 字模：从 8x16font_entry 起每字 0x40 字节
-    for i in range(n):
-      off = ENTRY_FONT_8x16 + i * BYTES_PER_CHAR_8x16
-      f.seek(off)
-      f.write(data_8x16[i * BYTES_PER_CHAR_8x16 : (i + 1) * BYTES_PER_CHAR_8x16])
+    mapping: dict[str, dict[str, Any]] = {}
+    for index, char in enumerate(chars):
+        mapping[char] = {
+            "mapping_key": profile.mapping_key_start_8x16 + index,
+            "8x16": profile.font_index_start_8x16 + index,
+            "8x8": profile.font_index_start_8x8 + index,
+            "8x8font_entry": profile.font_entry_8x8 + index * GLYPH_BYTES_8X8,
+            "8x16font_entry": profile.font_entry_8x16 + index * GLYPH_BYTES_8X16,
+        }
 
-    # 5) 注入 mapping：key = mapping_key（小端 u16），val 分别为 8x16/8x8 的 font offset
-    for i in range(n):
-      mapping_key = LAST_MAPPING_OFFSET_8x16 + i
-      val_8x16 = LAST_FONT_OFFSET_8x16 + i
-      val_8x8 = LAST_FONT_OFFSET_8x8 + i
+    data_8x8 = _render_8x8(chars, font_path_8x8, fallback_font_path)
+    data_8x16 = _render_8x16(
+        chars,
+        font_path_8x16,
+        scale_8x16_mode=scale_8x16_mode,
+        fallback_font_path=fallback_font_path,
+    )
 
-      f.seek(ENTRY_MAPPING_8x16 + i * 4)
-      f.write(struct.pack("<HH", mapping_key & 0xFFFF, val_8x16 & 0xFFFF))
-      f.seek(ENTRY_MAPPING_8x8 + i * 4)
-      f.write(struct.pack("<HH", mapping_key & 0xFFFF, val_8x8 & 0xFFFF))
+    rom_length = len(rom_data)
+    _check_region(rom_length, profile.font_entry_8x8, len(data_8x8), "8x8 字模区")
+    _check_region(rom_length, profile.font_entry_8x16, len(data_8x16), "8x16 字模区")
+    _check_region(
+        rom_length,
+        profile.mapping_append_8x8,
+        count * MAPPING_ENTRY_BYTES,
+        "8x8 映射表扩展区",
+    )
+    _check_region(
+        rom_length,
+        profile.mapping_append_8x16,
+        count * MAPPING_ENTRY_BYTES,
+        "8x16 映射表扩展区",
+    )
+    _check_region(rom_length, profile.count_entry_8x8, 4, "8x8 字符数")
+    _check_region(rom_length, profile.count_entry_8x16, 4, "8x16 字符数")
 
-    # 6) 写入 8x8/8x16 字符数：LAST_*_COUNT + 写入字符数，u32 小端序
-    f.seek(ENTRY_8x8_COUNT)
-    f.write(struct.pack("<I", (LAST_8x8_COUNT + n) & 0xFFFFFFFF))
-    f.seek(ENTRY_8x16_COUNT)
-    f.write(struct.pack("<I", (LAST_8x16_COUNT + n) & 0xFFFFFFFF))
+    start = profile.font_entry_8x8
+    rom_data[start : start + len(data_8x8)] = data_8x8
+    start = profile.font_entry_8x16
+    rom_data[start : start + len(data_8x16)] = data_8x16
 
-  return mapping
+    for index in range(count):
+        # A text slot is reused by both lookup routines. Both tables therefore
+        # need the same external key; only the pointed-to glyph index differs.
+        mapping_key = profile.mapping_key_start_8x16 + index
+        struct.pack_into(
+            "<HH",
+            rom_data,
+            profile.mapping_append_8x16 + index * MAPPING_ENTRY_BYTES,
+            mapping_key & 0xFFFF,
+            (profile.font_index_start_8x16 + index) & 0xFFFF,
+        )
+        struct.pack_into(
+            "<HH",
+            rom_data,
+            profile.mapping_append_8x8 + index * MAPPING_ENTRY_BYTES,
+            mapping_key & 0xFFFF,
+            (profile.font_index_start_8x8 + index) & 0xFFFF,
+        )
 
-def load_translations():
-  with open(TRANSLATIONS_FILE_PATH, 'rb') as f:
-    data = json.load(f)
-  return data
+    struct.pack_into(
+        "<I",
+        rom_data,
+        profile.count_entry_8x8,
+        (profile.mapping_count_8x8 + count) & 0xFFFFFFFF,
+    )
+    struct.pack_into(
+        "<I",
+        rom_data,
+        profile.count_entry_8x16,
+        (profile.mapping_count_8x16 + count) & 0xFFFFFFFF,
+    )
+    return mapping
 
 
-def apply_prepatch(rom_path: str | Path, prepatch_path: str | Path | None = None) -> int:
-  """
-  从 prepatch.json 读取差异列表（与 differ.py 输出格式一致：pos + bytes），
-  按顺序写入 ROM 对应位置。若 prepatch_path 未指定则使用默认 PREPATCH_FILE_PATH。
-  返回写入的 patch 条数；若文件不存在则返回 0。
-  """
-  path = Path(prepatch_path or PREPATCH_FILE_PATH)
-  if not path.exists():
-    return 0
-  with open(path, "r", encoding="utf-8") as f:
-    patches = json.load(f)
-  if not patches:
-    return 0
-  rom_path = Path(rom_path)
-  with open(rom_path, "r+b") as f:
-    for item in patches:
-      pos = item["pos"]
-      offset = int(pos, 16) if isinstance(pos, str) else int(pos)
-      raw = item["bytes"]
-      data = bytes(b & 0xFF for b in raw)
-      f.seek(offset)
-      f.write(data)
-  return len(patches)
-
-def take_chars(data: list[dict]):
-  fonts = set()
-  for translation in data:
-    if translation["skiped"]:
-      continue
-    if translation["translation"] == "":
-      continue
-    chars = translation['translation']
-    for char in chars:
-      if not char.isprintable():
-        continue
-      fonts.add(char)
-  return sorted(fonts)
-
-# 全角空格，用于与原文长度对齐时填充
-FULL_WIDTH_SPACE = "　"
-
-# 空格（半角/全角）写入 ROM 时使用 Shift-JIS 编码 0x8140（全角空格）
-SPACE_ROM_BYTES = bytes([0x81, 0x40])
+def load_translations(path: str | Path = TRANSLATIONS_FILE_PATH) -> list[dict[str, Any]]:
+    with open(path, "rb") as handle:
+        data = json.load(handle)
+    if not isinstance(data, list):
+        raise ValueError("translations.json 顶层应为数组")
+    return data
 
 
 def _parse_offset(offset: str | int) -> int:
-  """将 translations.json 中的 offset 转为整数（支持 0x 十六进制字符串）。"""
-  if isinstance(offset, int):
-    return offset
-  s = offset.strip()
-  if s.startswith("0x") or s.startswith("0X"):
-    return int(s, 16)
-  return int(s, 10)
+    return parse_offset(offset)
 
 
-def _encode_char_for_rom(ch: str, mapping: dict[str, dict[str, Any]]) -> bytes:
-  """将单个字符编码为 ROM 用 2 字节：空格用 0x8140，其他用 mapping_key 大端序；未在 mapping 中的字符用 Shift-JIS。"""
-  if ch in (" ", FULL_WIDTH_SPACE):
-    return SPACE_ROM_BYTES
-  if ch in mapping:
-    key = mapping[ch]["mapping_key"] & 0xFFFF
-    return struct.pack(">H", key)
-  # 未在 mapping 中的字符（如未翻译的日文）用 Shift-JIS
-  return ch.encode("shift_jis", errors="replace")[:2].ljust(2, b"\x00")
-
-
-def encode_translation_for_rom(text: str, mapping: dict[str, dict[str, Any]]) -> bytes:
-  """将整段译文编码为 ROM 用字节：每字 2 字节，空格 0x8140，其余为 mapping_key 大端序（或 Shift-JIS）。"""
-  out = bytearray()
-  for ch in text:
-    out += _encode_char_for_rom(ch, mapping)
-  return bytes(out)
-
-
-def patch_translations_to_rom(
-    rom_path: str | Path,
-    data: list[dict],
-    mapping: dict[str, dict[str, Any]],
-) -> None:
-  """根据 translations.json 的 offset，用 mapping 将译文编码后写入 ROM 对应位置。"""
-  rom_path = Path(rom_path)
-  with open(rom_path, "r+b") as f:
+def take_chars(data: list[dict[str, Any]]) -> list[str]:
+    """收集需要新字模的字符；空格与控制标记使用 ROM 既有编码，不占字模。"""
+    chars: set[str] = set()
     for entry in data:
-      if entry.get("skiped"):
-        continue
-      trans = entry.get("translation", "")
-      if not trans:
-        continue
-      orig = entry.get("original", "")
-      s = translation_to_fixed_length(trans, orig)
-      offset = _parse_offset(entry["offset"])
-      encoded = encode_translation_for_rom(s, mapping)
-      f.seek(offset)
-      f.write(encoded)
+        if entry.get("skiped") or not entry.get("translation"):
+            continue
+        for char in entry["translation"]:
+            if char == MARKER_CHAR or char.isspace() or not char.isprintable():
+                continue
+            chars.add(char)
+    return sorted(chars)
+
+
+def _encode_char_for_rom(char: str, mapping: dict[str, dict[str, Any]]) -> bytes:
+    """将单个字符编码为 2 字节；空格与保护标记 "@" 均为 0x8140。"""
+    if char in (" ", FULL_WIDTH_SPACE, MARKER_CHAR):
+        return SPACE_ROM_BYTES
+    if char in mapping:
+        key = mapping[char]["mapping_key"] & 0xFFFF
+        return struct.pack(">H", key)
+    # 未翻译的日文等保留字符回退到 Shift-JIS。
+    return char.encode("shift_jis", errors="replace")[:2].ljust(2, b"\x00")
+
+
+def encode_translation_for_rom(
+    text: str,
+    mapping: dict[str, dict[str, Any]],
+) -> bytes:
+    out = bytearray()
+    for char in text:
+        out += _encode_char_for_rom(char, mapping)
+    return bytes(out)
 
 
 def translation_to_fixed_length(translation: str, original: str) -> str:
-  """将译文按原文长度对齐：不足用全角空格右填充，过长截断。用于写入 ROM 等固定长度场景。"""
-  orig_len = len(original)
-  s = (translation or "").strip()
-  if len(s) >= orig_len:
-    return s[:orig_len]
-  # 与 translate_with_glm.align_length 一致：原文尾有全角空格则用全角填充
-  pad_char = FULL_WIDTH_SPACE if (original.endswith(FULL_WIDTH_SPACE) or FULL_WIDTH_SPACE in original[-10:]) else " "
-  return s + pad_char * (orig_len - len(s))
+    """按原文定长对齐译文：去掉首尾空白后不足补空格，过长截断。"""
+    original_length = len(original)
+    text = (translation or "").strip()
+    if len(text) >= original_length:
+        return text[:original_length]
+    pad_char = (
+        FULL_WIDTH_SPACE
+        if (original.endswith(FULL_WIDTH_SPACE) or FULL_WIDTH_SPACE in original[-10:])
+        else " "
+    )
+    return text + pad_char * (original_length - len(text))
 
 
-def validate_translations(data: list[dict]):
-  """校验：译文长度不得超过原文（可更短，写入时由 translation_to_fixed_length 填充）。"""
-  for translation in data:
-    if translation["skiped"]:
-      continue
-    if translation["translation"] == "":
-      continue
-    orig = translation["original"]
-    trans = translation["translation"]
-    if len(trans) > len(orig):
-      raise ValueError(
-        f"translation length ({len(trans)}) must not exceed original length ({len(orig)}), offset: {translation['offset']}"
-      )
+def validate_translations(data: list[dict[str, Any]]) -> None:
+    """校验去掉对齐空白后的译文不超过原文槽位长度。"""
+    for entry in data:
+        if entry.get("skiped") or not entry.get("translation"):
+            continue
+        original = entry["original"]
+        translation = entry["translation"].strip()
+        if len(translation) > len(original):
+            raise ValueError(
+                f"translation length ({len(translation)}) must not exceed "
+                f"original length ({len(original)}), offset: {entry['offset']}"
+            )
 
 
+def patch_translations_to_rom(
+    rom_data: bytearray,
+    data: list[dict[str, Any]],
+    mapping: dict[str, dict[str, Any]],
+) -> int:
+    """用 mapping 编码译文并写回 ROM，返回成功写入的条目数。"""
+    written = 0
+    for entry in data:
+        if entry.get("skiped"):
+            continue
+        translation = entry.get("translation", "")
+        if not translation:
+            continue
+        original = entry.get("original", "")
+        aligned = translation_to_fixed_length(translation, original)
+        encoded = encode_translation_for_rom(aligned, mapping)
+        offset = _parse_offset(entry["offset"])
+        slot_length = len(bytes.fromhex(entry["hex"])) if entry.get("hex") else len(encoded)
+        if len(encoded) > slot_length:
+            raise ValueError(
+                f"编码后文本超出原文槽位：0x{offset:X} "
+                f"({len(encoded)} > {slot_length} 字节)"
+            )
+        if offset < 0 or offset + slot_length > len(rom_data):
+            raise ValueError(f"文本写入越界：0x{offset:X}+{slot_length}")
+        rom_data[offset : offset + len(encoded)] = encoded
+        written += 1
+    return written
 
-@click.command(help="校验译文并向 ROM 注入扩展字模与映射，返回字符位置 dict 供后续文本用")
+
+@click.command(help="校验译文并向 ROM 注入扩展字模与映射，支持日版 Rev 0 / Rev 1")
 @click.argument("rom_path", type=click.Path(exists=True, path_type=Path))
 @click.argument("font_8x8", type=click.Path(exists=True, path_type=Path))
 @click.argument("font_8x16", type=click.Path(exists=True, path_type=Path), required=False)
-@click.option("--out-rom", "-o", type=click.Path(path_type=Path), help="输出到此 ROM 文件，不修改原 ROM")
-@click.option("--out-mapping", "-m", type=click.Path(path_type=Path), help="将返回的字符→位置 dict 写入此 JSON 文件，供后续 ROM 文本使用")
-@click.option("--8x16-scale", "scale_8x16", type=click.Choice(["none", "scale", "pad"], case_sensitive=False), default="none", help="8x16 字模方式：none=直接 16px 渲染；scale=8x12 提取后缩放到 8x16；pad=8x12 提取后填充到 8x16")
-def main(rom_path: Path, font_8x8: Path, font_8x16: Path | None, out_rom: Path | None, out_mapping: Path | None, scale_8x16: str) -> None:
-  """
-  校验译文并向 ROM 注入扩展字模与映射，返回字符位置 dict 供后续文本用。
+@click.option(
+    "--out-rom",
+    "-o",
+    type=click.Path(path_type=Path),
+    help="输出到此 ROM 文件；不指定则原地修改输入 ROM",
+)
+@click.option(
+    "--out-mapping",
+    "-m",
+    type=click.Path(path_type=Path),
+    help="将字符→位置 dict 写入此 JSON 文件",
+)
+@click.option(
+    "--8x16-scale",
+    "scale_8x16",
+    type=click.Choice(["none", "scale", "pad"], case_sensitive=False),
+    default="none",
+    help="8x16 字模方式：none=直接 16px；scale=8x12 放大；pad=8x12 居中填充",
+)
+@click.option(
+    "--version",
+    "version",
+    type=click.Choice([AUTO, REV0, REV1], case_sensitive=False),
+    default=AUTO,
+    show_default=True,
+    help="目标 ROM 版本；auto 根据 SHA-256 自动识别",
+)
+@click.option(
+    "--fallback-font",
+    "fallback_font",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="主字体缺字时使用的回退 TTF（8x8 与 8x16 共用）",
+)
+def main(
+    rom_path: Path,
+    font_8x8: Path,
+    font_8x16: Path | None,
+    out_rom: Path | None,
+    out_mapping: Path | None,
+    scale_8x16: str,
+    version: str,
+    fallback_font: Path | None,
+) -> None:
+    source_rom = rom_path.read_bytes()
+    try:
+        profile_id = resolve_profile(version, source_rom)
+    except UnsupportedRomError as exc:
+        raise click.ClickException(str(exc)) from exc
+    profile = PROFILES[profile_id]
 
-  Args:
-    rom_path: GBA ROM 文件路径。
-    font_8x8: 8x8 字体文件路径（如 TTF），用于渲染小字。
-    font_8x16: 可选。8x16 字体文件路径；不传则与 8x8 使用同一字体。
-    out_rom: 可选。指定则输出到此 ROM 文件，不修改原 ROM。
-    out_mapping: 可选。将字符→位置 dict 写入的 JSON 路径，供后续 ROM 文本使用。
-    scale_8x16: none/scale/pad。scale 或 pad 时 8x16 先用 12px 渲染成 8x12，再缩放或填充到 8x16。
+    font_16 = font_8x16 if font_8x16 is not None else font_8x8
+    if font_8x16 is None:
+        click.echo("未指定 8x16 字体，8x8 与 8x16 使用同一字体")
+    click.echo(f"ROM 版本：{profile.label} [{profile_id}]")
+    click.echo(f"源 ROM SHA-256：{hashlib.sha256(source_rom).hexdigest()}")
+    if scale_8x16 != "none":
+        click.echo(
+            f"8x16 字模：先 12px 渲染为 8x12，再"
+            f"{'缩放' if scale_8x16 == 'scale' else '填充'}到 8x16"
+        )
+    if fallback_font is not None:
+        click.echo(f"缺字回退字体：{fallback_font}")
 
-  Example:
-    python patch.py rom.gba font.ttf -o patched.gba -m font_mapping.json
-    python patch.py rom.gba debug/fusion-pixel-8px-monospaced-zh_hans.ttf debug/MZPXflat.ttf --8x16-scale pad -o patched.gba  -m font_mapping.json
-    python patch.py rom.gba font_8x8.ttf font_8x16.ttf --8x16-scale scale -o patched.gba -m font_mapping.json
-  """
-  font_16 = font_8x16 if font_8x16 is not None else font_8x8
-  if font_8x16 is None:
-    click.echo("未指定 8x16 字体，8x8 与 8x16 使用同一字体")
-  if scale_8x16 != "none":
-    click.echo(f"8x16 字模：先 12px 渲染为 8x12，再{'缩放' if scale_8x16 == 'scale' else '填充'}到 8x16")
+    try:
+        upstream_prepatch = load_json_prepatch(PREPATCH_FILE_PATH)
+        memory_patches = build_memory_patches(profile_id, source_rom, upstream_prepatch)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
-  data = load_translations()
-  validate_translations(data)
-  chars = take_chars(data)
-  click.echo(f"chars count: {len(chars)}")
+    data = load_translations()
+    prepared = prepare_translations(profile_id, data)
+    try:
+        validate_translations(prepared)
+        active = validate_text_bank(source_rom, prepared)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
-  target_rom = out_rom if out_rom else rom_path
-  if out_rom:
-    shutil.copy2(rom_path, out_rom)
-    click.echo(f"已复制 {rom_path} -> {out_rom}")
+    chars = take_chars(prepared)
+    click.echo(
+        f"有效译文：{len(active)} 条；新增字模：{len(chars)} 个"
+        f"（容量 {profile_capacity(profile)}）"
+    )
 
-  n_prepatch = apply_prepatch(target_rom)
-  if n_prepatch:
-    click.echo(f"已从 prepatch.json 应用 {n_prepatch} 处 prepatch 到 {target_rom}")
+    patched = bytearray(source_rom)
+    try:
+        apply_memory_patches(patched, memory_patches)
+        mapping = inject_fonts(
+            patched,
+            chars,
+            profile,
+            font_8x8,
+            font_16,
+            scale_8x16_mode=scale_8x16,
+            fallback_font_path=fallback_font,
+        )
+        written = patch_translations_to_rom(patched, prepared, mapping)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
 
-  mapping = inject_fonts(target_rom, chars, font_8x8, font_16, scale_8x16_mode=scale_8x16)
-  click.echo(f"已向 {target_rom} 注入 {len(chars)} 字 8x8/8x16 字模与映射表")
+    target_rom = out_rom if out_rom is not None else rom_path
+    try:
+        target_rom.write_bytes(patched)
+    except OSError as exc:
+        raise click.ClickException(f"写入 {target_rom} 失败：{exc}") from exc
 
-  patch_translations_to_rom(target_rom, data, mapping)
-  click.echo("已根据 translations.json 的 offset 与 mapping 替换 ROM 内对应文本")
+    click.echo(f"已应用 {len(memory_patches)} 处版本适配/预制补丁到内存镜像")
+    click.echo("已注入 8x8/8x16 字模、映射表扩展与字符数")
+    click.echo(f"已写回 {written} 条译文")
+    click.echo(
+        f"输出：{target_rom}（{len(patched)} 字节，"
+        f"SHA-256 {hashlib.sha256(patched).hexdigest()}）"
+    )
 
-  if out_mapping:
-    with open(out_mapping, "w", encoding="utf-8") as f:
-      json.dump(mapping, f, ensure_ascii=False, indent=2)
-    click.echo(f"字符位置 dict 已写入 {out_mapping}")
+    if out_mapping is not None:
+        out_mapping.write_text(
+            json.dumps(mapping, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        click.echo(f"字符位置 dict 已写入 {out_mapping}")
 
 
 if __name__ == "__main__":
-  main()
+    main()
