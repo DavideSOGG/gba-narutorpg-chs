@@ -118,7 +118,7 @@ def test_render_glyph_uses_fallback_then_reports_missing_codepoint() -> None:
 def test_inject_fonts_writes_shared_mapping_keys_and_nonempty_glyphs() -> None:
     repo = Path(__file__).resolve().parents[1]
     font_8x8 = repo / "assets" / "fonts" / "fusion-pixel-8px-monospaced-zh_hans.ttf"
-    font_8x16 = repo / "assets" / "fonts" / "MZPXorig.ttf"
+    font_8x16 = repo / "assets" / "fonts" / "unifont-16.0.04.ttf"
     if not font_8x8.exists() or not font_8x16.exists():
         pytest.skip("font assets unavailable")
 
@@ -131,7 +131,7 @@ def test_inject_fonts_writes_shared_mapping_keys_and_nonempty_glyphs() -> None:
         profile,
         font_8x8,
         font_8x16,
-        scale_8x16_mode="pad",
+        scale_8x16_mode="bitmap",
         fallback_font_path=font_8x16,
     )
 
@@ -174,3 +174,43 @@ def test_inject_fonts_rejects_capacity_and_invalid_scale_mode() -> None:
         rom_patch.inject_fonts(bytearray(0x540000), too_many, profile, "unused.ttf", "unused.ttf")
     with pytest.raises(ValueError, match="未知的 8x16 渲染方式"):
         rom_patch.inject_fonts(bytearray(0x540000), [], profile, "unused.ttf", "unused.ttf", "bad")
+
+
+def test_gray_to_8x16_keeps_baseline_and_coverage_threshold() -> None:
+    mod = rom_patch._load_font_module("font_8x16", "8x16_font.py")
+
+    low = mod.gray_to_8x16([[255, 255], [255, 255]], 2, 2, 0, 2, 16)
+    assert low[12][0] == 1
+    assert low[13][0] == 1
+    assert low[0][0] == 0
+
+    below = mod.gray_to_8x16([[100]], 1, 1, 0, 1, 16)
+    above = mod.gray_to_8x16([[130]], 1, 1, 0, 1, 16)
+    assert below[13][0] == 0
+    assert above[13][0] == 1
+
+
+def test_render_8x16_supports_variable_font_weight() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    font = repo / "assets" / "fonts" / "SourceHanSansCN-VF.ttf"
+    if not font.exists():
+        pytest.skip("font asset unavailable")
+
+    light = rom_patch._render_8x16(
+        ["警", "鬱"], font, scale_8x16_mode="none", weight_8x16=250
+    )
+    regular = rom_patch._render_8x16(
+        ["警", "鬱"], font, scale_8x16_mode="none", weight_8x16=400
+    )
+    assert len(light) == len(regular) == 2 * 64
+    assert light != regular
+
+
+def test_gray_to_8x16_supersampled_maps_area_to_output_rows() -> None:
+    mod = rom_patch._load_font_module("font_8x16", "8x16_font.py")
+    rows = [[255] * 8 for _ in range(4)]
+    glyph = mod.gray_to_8x16_supersampled(rows, 8, 4, 0, 4, 32)
+    assert glyph[12][0] == 1
+    assert glyph[12][1] == 1
+    assert glyph[13][0] == 1
+    assert glyph[0][0] == 0

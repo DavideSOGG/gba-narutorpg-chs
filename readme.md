@@ -85,7 +85,9 @@ gba-narutorpg-chs/
 | 尺寸 | 推荐字体 | 来源与文件 |
 |------|----------|------------|
 | **8×8** 小字 | [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font)（缝合像素字体） | 使用其 **8px 等宽 TTF**，如 `fusion-pixel-8px-monospaced-zh_hans.ttf` |
-| **8×16** 大字 | [MuzaiPixel](https://github.com/DWNfonts/MuzaiPixel)（目哉像素，k8×12） | 使用 **8×12 格** 提取字模后 **pad 到 8×16**（`--8x16-scale pad`）；字体如 `MZPXorig.ttf` / `MZPXflat.ttf` |
+| **8×16** 大字 | [GNU Unifont](https://unifoundry.com/unifont/)（Unifont 16.0.04） | 使用仓库自带的 `unifont-16.0.04.ttf`；以 16px 原生点阵渲染到 16×16 网格，再横向两列按 OR 压成 8×16 |
+
+GBA 的 8×16 字模每格只有 8×16 像素。Unifont 是为 16×16 像素网格手工设计的原生点阵字体，`patch.py` 以 16px 单色模式直接取出原始字模，居中放入 16×16 网格后把相邻两列按 OR 合并成 8px 宽。这条路径不使用抗锯齿、缩放或灰度阈值，因此笔画是确定的 1px 像素，不会出现矢量字缩小后的灰阶涂抹和粘连。仓库自带的 `unifont-16.0.04.ttf` 覆盖当前构建全部 2,157 个字；Fusion Pixel 8px 缺少的 `β` 也由 `--fallback-font` 指向同一份 Unifont 补齐。Unifont 的 SIL OFL 1.1、GPLv2+（含字体嵌入例外）许可原文见 `assets/fonts/Unifont-OFL-1.1.txt` 与 `assets/fonts/Unifont-LICENSE.txt`。旧的 MuzaiPixel 字体与许可证已移除。`--8x16-scale` 默认为 `bitmap`；`none`（矢量字体 32px 超采样，可配合 `--8x16-weight` 调可变字重）与 `scale|pad`（旧版 8×12 像素字体兼容路径）仅作实验或兼容保留，不用于当前参考构建。
 
 **依赖**：
 
@@ -97,7 +99,7 @@ pip install -r python/requirements.txt   # freetype-py, pillow, click
 
 | 操作 | 命令 |
 |------|------|
-| 构建汉化 ROM | `python python/patch.py 原版.gba assets/fonts/fusion-pixel-8px-monospaced-zh_hans.ttf assets/fonts/MZPXorig.ttf --8x16-scale pad --fallback-font assets/fonts/MZPXorig.ttf -o 汉化.gba -m font_mapping.json`（`--version auto` 自动识别 Rev 0 / Rev 1） |
+| 构建汉化 ROM | `python python/patch.py 原版.gba assets/fonts/fusion-pixel-8px-monospaced-zh_hans.ttf assets/fonts/unifont-16.0.04.ttf --fallback-font assets/fonts/unifont-16.0.04.ttf -o 汉化.gba -m font_mapping.json`（`--version auto` 自动识别 Rev 0 / Rev 1） |
 | 生成补丁 | `python python/differ.py 汉化.gba 原版.gba -o patcher/diff.json`（顺序是“汉化 ROM、原版 ROM”；Rev 1 输出到 `patcher/diff-rev1.json`） |
 | 8×8 字模（debug） | `python python/debug/8x8_font.py`（脚本内配置 `font_path`、`chars`） |
 | 8×16 字模（debug） | `python python/debug/8x16_font.py` |
@@ -110,9 +112,8 @@ $env:PYTHONPATH = (Resolve-Path vendor\pylibs).Path
 python python\patch.py `
   "Naruto RPG - Uketsugareshi Hi no Ishi (Japan) (Rev 1).gba" `
   assets\fonts\fusion-pixel-8px-monospaced-zh_hans.ttf `
-  assets\fonts\MZPXorig.ttf `
-  --8x16-scale pad `
-  --fallback-font assets\fonts\MZPXorig.ttf `
+  assets\fonts\unifont-16.0.04.ttf `
+  --fallback-font assets\fonts\unifont-16.0.04.ttf `
   -o "Naruto RPG - Uketsugareshi Hi no Ishi (Japan) (Rev 1) (CHS).gba" `
   -m font_mapping_rev1.json
 

@@ -29,6 +29,155 @@ def ft_render_mono(face, ch, px_size=16, cell_size=None):
             px[y][x] = bit
     return px, w, h
 
+
+def ft_render_gray(face, ch, px_size=16):
+    """按 16px 灰度栅格化字形，返回覆盖度、尺寸及基线定位信息。"""
+    face.set_pixel_sizes(0, px_size)
+    face.load_char(ch, freetype.FT_LOAD_RENDER)
+    glyph = face.glyph
+    bmp = glyph.bitmap
+    rows = [
+        list(bmp.buffer[y * bmp.pitch : y * bmp.pitch + bmp.width])
+        for y in range(bmp.rows)
+    ]
+    return rows, bmp.width, bmp.rows, glyph.bitmap_left, glyph.bitmap_top, glyph.advance.x / 64
+
+
+def _trim_horizontal(rows, left, limit=16):
+    """宽于目标格时只裁掉左右两侧覆盖度较低的列，避免丢掉边缘笔画。"""
+    rows = [list(row) for row in rows]
+    while rows and len(rows[0]) > limit:
+        left_ink = sum(row[0] for row in rows)
+        right_ink = sum(row[-1] for row in rows)
+        if left_ink <= right_ink:
+            rows = [row[1:] for row in rows]
+            left += 1
+        else:
+            rows = [row[:-1] for row in rows]
+    return rows, left
+
+
+def _trim_vertical(rows, top, limit=16):
+    """高于目标格时移除覆盖度最低的扫描行，尽量保住括号等字形的上下端。"""
+    rows = [list(row) for row in rows]
+    while len(rows) > limit:
+        index = min(range(len(rows)), key=lambda y: sum(rows[y]))
+        rows.pop(index)
+        if index == 0:
+            top -= 1
+    return rows, top
+
+
+def gray_to_8x16(rows, width, height, left, top, advance, threshold=0.24, baseline=14):
+    """把 16px 灰度字形压成 8x16 点阵。
+
+    横向每两列取平均覆盖度后按阈值二值化，比直接 OR 更少粘连和断笔；
+    同时按字体基线定位，保留弯引号、逗号、句号等标点原本的上下位置。
+    """
+    if width <= 0 or height <= 0:
+        return [[0] * 8 for _ in range(16)]
+    rows = [list(row[:width]) for row in rows[:height]]
+    rows, left = _trim_horizontal(rows, left)
+    rows, top = _trim_vertical(rows, top)
+    width = len(rows[0])
+    height = len(rows)
+
+    advance = min(16.0, max(0.0, advance))
+    origin_x = (16 - int(round(advance))) // 2 if advance < 16 else 0
+    ox = origin_x + left
+    if ox < 0:
+        ox = 0
+    if ox + width > 16:
+        ox = 16 - width
+
+    oy = baseline - top
+    if oy + height > 16:
+        oy = 16 - height
+    if oy < 0:
+        oy = 0
+
+    canvas = [[0] * 16 for _ in range(16)]
+    for y, row in enumerate(rows):
+        ty = oy + y
+        if not 0 <= ty < 16:
+            continue
+        for x, value in enumerate(row):
+            tx = ox + x
+            if 0 <= tx < 16:
+                canvas[ty][tx] = value
+
+    cutoff = threshold * 510.0
+    out = [[0] * 8 for _ in range(16)]
+    for y in range(16):
+        for x in range(8):
+            out[y][x] = 1 if canvas[y][2 * x] + canvas[y][2 * x + 1] >= cutoff else 0
+    return out
+
+
+def gray_to_8x16_supersampled(
+    rows,
+    width,
+    height,
+    left,
+    top,
+    advance,
+    ppem=32,
+    threshold=0.18,
+    baseline=14,
+):
+    """把 32px 灰度字形按区域覆盖度降采样为 8x16 点阵。
+
+    32px 字形每个输出像素对应 4x2 的覆盖度区域。先去掉小字号 hinting 的
+    行抖动，再把细笔画按覆盖率压成 1px，既减重又尽量保持笔画连续。
+    """
+    if width <= 0 or height <= 0:
+        return [[0] * 8 for _ in range(16)]
+    rows = [list(row[:width]) for row in rows[:height]]
+    rows, left = _trim_horizontal(rows, left, ppem)
+    rows, top = _trim_vertical(rows, top, ppem)
+    width = len(rows[0])
+    height = len(rows)
+
+    advance = min(float(ppem), max(0.0, advance))
+    origin_x = (ppem - int(round(advance))) // 2 if advance < ppem else 0
+    ox = origin_x + left
+    if ox < 0:
+        ox = 0
+    if ox + width > ppem:
+        ox = ppem - width
+
+    baseline_src = round(baseline * ppem / 16)
+    oy = baseline_src - top
+    if oy + height > ppem:
+        oy = ppem - height
+    if oy < 0:
+        oy = 0
+
+    canvas = [[0] * ppem for _ in range(ppem)]
+    for y, row in enumerate(rows):
+        ty = oy + y
+        if not 0 <= ty < ppem:
+            continue
+        for x, value in enumerate(row):
+            tx = ox + x
+            if 0 <= tx < ppem:
+                canvas[ty][tx] = value
+
+    out = [[0] * 8 for _ in range(16)]
+    for out_y in range(16):
+        y0 = out_y * ppem // 16
+        y1 = (out_y + 1) * ppem // 16
+        for out_x in range(8):
+            x0 = out_x * ppem // 8
+            x1 = (out_x + 1) * ppem // 8
+            total = 0
+            count = (y1 - y0) * (x1 - x0)
+            for sy in range(y0, y1):
+                for sx in range(x0, x1):
+                    total += canvas[sy][sx]
+            out[out_y][out_x] = 1 if total / (count * 255.0) >= threshold else 0
+    return out
+
 def blit_center(src, sw, sh, dw, dh, xoff=0, yoff=0):
     dst = [[0]*dw for _ in range(dh)]
     ox = (dw - sw)//2 + xoff

@@ -57,21 +57,22 @@ def _load_font_module(name: str, filename: str):
 
 
 def _render_glyph(
-    render: Callable[[Any, str], tuple[list[list[int]], int, int]],
+    render: Callable[[Any, str], tuple[Any, ...]],
     primary: Any,
     fallback: Any | None,
     char: str,
     label: str,
-) -> tuple[list[list[int]], int, int]:
+) -> tuple[Any, ...]:
     faces = [primary]
     if fallback is not None:
         faces.append(fallback)
     for face in faces:
         if face.get_char_index(ord(char)) == 0:
             continue
-        px, w, h = render(face, char)
+        result = render(face, char)
+        w, h = result[1], result[2]
         if w > 0 and h > 0:
-            return px, w, h
+            return result
     raise ValueError(f"{label} 主字体与回退字体都没有可用字形：{char!r} (U+{ord(char):04X})")
 
 
@@ -86,7 +87,7 @@ def _render_8x8(
     primary = freetype.Face(str(font_path_8x8))
     fallback = freetype.Face(str(fallback_font_path)) if fallback_font_path else None
 
-    def render(face: Any, char: str) -> tuple[list[list[int]], int, int]:
+    def render(face: Any, char: str) -> tuple[Any, ...]:
         return mod.ft_render_mono(face, char, px_size=8)
 
     out = bytearray()
@@ -100,34 +101,54 @@ def _render_8x8(
 def _render_8x16(
     chars: list[str],
     font_path_8x16: str | Path,
-    scale_8x16_mode: str = "none",
+    scale_8x16_mode: str = "bitmap",
     fallback_font_path: str | Path | None = None,
+    weight_8x16: int = 250,
 ) -> bytes:
-    """渲染 8x16 字模。none=直接 16px；scale=8x12 放大；pad=8x12 居中填充。"""
+    """渲染 8x16 字模。
+
+    bitmap（默认）：16px 原生点阵字模居中后横向 OR 压缩为 8x16；
+    none：矢量字体 32px 灰度栅格化后按 4x2 区域覆盖度降采样，并保留字体基线；
+    scale/pad：旧版 8x12 像素字体兼容路径。
+    """
     mod = _load_font_module("font_8x16", "8x16_font.py")
     import freetype
 
     primary = freetype.Face(str(font_path_8x16))
     fallback = freetype.Face(str(fallback_font_path)) if fallback_font_path else None
+    for face in (primary, fallback):
+        if face is not None and face.has_multiple_masters:
+            try:
+                face.set_var_design_coords([weight_8x16], reset=False)
+            except freetype.FT_Exception as exc:
+                raise ValueError(f"无法为 8x16 可变字体设置字重 {weight_8x16}：{exc}") from exc
     use_8x12 = scale_8x16_mode in ("scale", "pad")
+    use_bitmap16 = scale_8x16_mode == "bitmap"
 
-    def render(face: Any, char: str) -> tuple[list[list[int]], int, int]:
+    def render(face: Any, char: str) -> tuple[Any, ...]:
         if use_8x12:
             return mod.ft_render_mono(face, char, cell_size=(8, 12))
-        return mod.ft_render_mono(face, char, px_size=16)
+        if use_bitmap16:
+            return mod.ft_render_mono(face, char, px_size=16)
+        return mod.ft_render_gray(face, char, px_size=32)
 
     out = bytearray()
     for char in chars:
-        px, w, h = _render_glyph(render, primary, fallback, char, "8x16")
+        result = _render_glyph(render, primary, fallback, char, "8x16")
         if use_8x12:
+            px, w, h = result[:3]
             glyph_8x12 = mod.blit_center(px, w, h, 8, 12)
             if scale_8x16_mode == "scale":
                 glyph_8x16 = mod.scale_8x12_to_8x16(glyph_8x12)
             else:
                 glyph_8x16 = mod.pad_8x12_to_8x16(glyph_8x12)
+        elif use_bitmap16:
+            px, w, h = result[:3]
+            canvas16 = mod.blit_center(px, w, h, 16, 16)
+            glyph_8x16 = mod.compress_16w_to_8w(canvas16, mode="or")
         else:
-            canvas_16x16 = mod.blit_center(px, w, h, 16, 16)
-            glyph_8x16 = mod.compress_16w_to_8w(canvas_16x16, mode="or")
+            rows, w, h, left, top, advance = result
+            glyph_8x16 = mod.gray_to_8x16_supersampled(rows, w, h, left, top, advance)
         out += mod.glyph8x16_to_gba4bpp(glyph_8x16)
     return bytes(out)
 
@@ -150,15 +171,16 @@ def inject_fonts(
     profile: RomProfile,
     font_path_8x8: str | Path,
     font_path_8x16: str | Path,
-    scale_8x16_mode: str = "none",
+    scale_8x16_mode: str = "bitmap",
     fallback_font_path: str | Path | None = None,
+    weight_8x16: int = 250,
 ) -> dict[str, dict[str, Any]]:
     """
     向 ROM 注入 8x8/8x16 字模、扩展 mapping 与字符数，并返回字符位置表。
 
     所有写入先在内存中完成；缺字、容量不足或越界都会在写盘前抛错。
     """
-    if scale_8x16_mode not in ("none", "scale", "pad"):
+    if scale_8x16_mode not in ("none", "scale", "pad", "bitmap"):
         raise ValueError(f"未知的 8x16 渲染方式：{scale_8x16_mode}")
 
     count = len(chars)
@@ -184,6 +206,7 @@ def inject_fonts(
         font_path_8x16,
         scale_8x16_mode=scale_8x16_mode,
         fallback_font_path=fallback_font_path,
+        weight_8x16=weight_8x16,
     )
 
     rom_length = len(rom_data)
@@ -366,9 +389,18 @@ def patch_translations_to_rom(
 @click.option(
     "--8x16-scale",
     "scale_8x16",
-    type=click.Choice(["none", "scale", "pad"], case_sensitive=False),
-    default="none",
-    help="8x16 字模方式：none=直接 16px；scale=8x12 放大；pad=8x12 居中填充",
+    type=click.Choice(["none", "scale", "pad", "bitmap"], case_sensitive=False),
+    default="bitmap",
+    show_default=True,
+    help="8x16 字模方式：bitmap=16px 原生点阵横向 OR 压缩（推荐，配合随仓库的 Unifont）；none=矢量字体 32px 超采样覆盖度压缩；scale/pad=旧版 8x12 像素字体兼容路径",
+)
+@click.option(
+    "--8x16-weight",
+    "weight_8x16",
+    type=click.IntRange(100, 900),
+    default=250,
+    show_default=True,
+    help="仅 --8x16-scale none 时生效：矢量可变字体的 wght 字重，默认 250 配合 32px 超采样；对静态点阵字体无效",
 )
 @click.option(
     "--version",
@@ -392,6 +424,7 @@ def main(
     out_rom: Path | None,
     out_mapping: Path | None,
     scale_8x16: str,
+    weight_8x16: int,
     version: str,
     fallback_font: Path | None,
 ) -> None:
@@ -407,7 +440,11 @@ def main(
         click.echo("未指定 8x16 字体，8x8 与 8x16 使用同一字体")
     click.echo(f"ROM 版本：{profile.label} [{profile_id}]")
     click.echo(f"源 ROM SHA-256：{hashlib.sha256(source_rom).hexdigest()}")
-    if scale_8x16 != "none":
+    if scale_8x16 == "bitmap":
+        click.echo("8x16 字模：16px 原生点阵居中后横向 OR 压缩为 8x16")
+    elif scale_8x16 == "none":
+        click.echo(f"8x16 字模：矢量字体 32px 超采样，wght={weight_8x16}")
+    else:
         click.echo(
             f"8x16 字模：先 12px 渲染为 8x12，再"
             f"{'缩放' if scale_8x16 == 'scale' else '填充'}到 8x16"
@@ -446,6 +483,7 @@ def main(
             font_16,
             scale_8x16_mode=scale_8x16,
             fallback_font_path=fallback_font,
+            weight_8x16=weight_8x16,
         )
         written = patch_translations_to_rom(patched, prepared, mapping)
     except ValueError as exc:
