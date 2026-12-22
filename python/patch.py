@@ -101,13 +101,14 @@ def _render_8x8(
 def _render_8x16(
     chars: list[str],
     font_path_8x16: str | Path,
-    scale_8x16_mode: str = "bitmap",
+    scale_8x16_mode: str = "muzai12",
     fallback_font_path: str | Path | None = None,
     weight_8x16: int = 250,
 ) -> bytes:
     """渲染 8x16 字模。
 
-    bitmap（默认）：16px 原生点阵字模居中后横向 OR 压缩为 8x16；
+    muzai12（默认）：MuzaiPixel k8x12 以原生 12px 单色点阵渲染，按基线放入 8x16；
+    bitmap：16px 原生点阵字模居中后横向 OR 压缩为 8x16（适用于 16x16 点阵字体）；
     none：矢量字体 32px 灰度栅格化后按 4x2 区域覆盖度降采样，并保留字体基线；
     scale/pad：旧版 8x12 像素字体兼容路径。
     """
@@ -122,10 +123,13 @@ def _render_8x16(
                 face.set_var_design_coords([weight_8x16], reset=False)
             except freetype.FT_Exception as exc:
                 raise ValueError(f"无法为 8x16 可变字体设置字重 {weight_8x16}：{exc}") from exc
+    use_muzai12 = scale_8x16_mode == "muzai12"
     use_8x12 = scale_8x16_mode in ("scale", "pad")
     use_bitmap16 = scale_8x16_mode == "bitmap"
 
     def render(face: Any, char: str) -> tuple[Any, ...]:
+        if use_muzai12:
+            return mod.ft_render_mono_metrics(face, char, px_size=12)
         if use_8x12:
             return mod.ft_render_mono(face, char, cell_size=(8, 12))
         if use_bitmap16:
@@ -135,7 +139,10 @@ def _render_8x16(
     out = bytearray()
     for char in chars:
         result = _render_glyph(render, primary, fallback, char, "8x16")
-        if use_8x12:
+        if use_muzai12:
+            px, w, h, left, top, _advance = result
+            glyph_8x16 = mod.blit_baseline(px, w, h, left, top, baseline=12)
+        elif use_8x12:
             px, w, h = result[:3]
             glyph_8x12 = mod.blit_center(px, w, h, 8, 12)
             if scale_8x16_mode == "scale":
@@ -171,7 +178,7 @@ def inject_fonts(
     profile: RomProfile,
     font_path_8x8: str | Path,
     font_path_8x16: str | Path,
-    scale_8x16_mode: str = "bitmap",
+    scale_8x16_mode: str = "muzai12",
     fallback_font_path: str | Path | None = None,
     weight_8x16: int = 250,
 ) -> dict[str, dict[str, Any]]:
@@ -180,7 +187,7 @@ def inject_fonts(
 
     所有写入先在内存中完成；缺字、容量不足或越界都会在写盘前抛错。
     """
-    if scale_8x16_mode not in ("none", "scale", "pad", "bitmap"):
+    if scale_8x16_mode not in ("muzai12", "none", "scale", "pad", "bitmap"):
         raise ValueError(f"未知的 8x16 渲染方式：{scale_8x16_mode}")
 
     count = len(chars)
@@ -389,10 +396,10 @@ def patch_translations_to_rom(
 @click.option(
     "--8x16-scale",
     "scale_8x16",
-    type=click.Choice(["none", "scale", "pad", "bitmap"], case_sensitive=False),
-    default="bitmap",
+    type=click.Choice(["muzai12", "bitmap", "none", "scale", "pad"], case_sensitive=False),
+    default="muzai12",
     show_default=True,
-    help="8x16 字模方式：bitmap=16px 原生点阵横向 OR 压缩（推荐，配合随仓库的 Unifont）；none=矢量字体 32px 超采样覆盖度压缩；scale/pad=旧版 8x12 像素字体兼容路径",
+    help="8x16 字模方式：muzai12=12px 原生单色点阵按基线放入 8x16（推荐，配合随仓库的 MuzaiPixel MZPXorig.ttf）；bitmap=16px 原生点阵横向 OR 压缩（适合 Unifont 等 16px 字体）；none=矢量字体 32px 超采样；scale/pad=旧版 8x12 压缩兼容路径",
 )
 @click.option(
     "--8x16-weight",
@@ -440,7 +447,9 @@ def main(
         click.echo("未指定 8x16 字体，8x8 与 8x16 使用同一字体")
     click.echo(f"ROM 版本：{profile.label} [{profile_id}]")
     click.echo(f"源 ROM SHA-256：{hashlib.sha256(source_rom).hexdigest()}")
-    if scale_8x16 == "bitmap":
+    if scale_8x16 == "muzai12":
+        click.echo("8x16 字模：MuzaiPixel 原生 12px 单色点阵，按基线放入 8x16")
+    elif scale_8x16 == "bitmap":
         click.echo("8x16 字模：16px 原生点阵居中后横向 OR 压缩为 8x16")
     elif scale_8x16 == "none":
         click.echo(f"8x16 字模：矢量字体 32px 超采样，wght={weight_8x16}")

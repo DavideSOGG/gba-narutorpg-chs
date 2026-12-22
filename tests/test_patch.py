@@ -118,7 +118,7 @@ def test_render_glyph_uses_fallback_then_reports_missing_codepoint() -> None:
 def test_inject_fonts_writes_shared_mapping_keys_and_nonempty_glyphs() -> None:
     repo = Path(__file__).resolve().parents[1]
     font_8x8 = repo / "assets" / "fonts" / "fusion-pixel-8px-monospaced-zh_hans.ttf"
-    font_8x16 = repo / "assets" / "fonts" / "unifont-16.0.04.ttf"
+    font_8x16 = repo / "assets" / "fonts" / "MZPXorig.ttf"
     if not font_8x8.exists() or not font_8x16.exists():
         pytest.skip("font assets unavailable")
 
@@ -131,7 +131,7 @@ def test_inject_fonts_writes_shared_mapping_keys_and_nonempty_glyphs() -> None:
         profile,
         font_8x8,
         font_8x16,
-        scale_8x16_mode="bitmap",
+        scale_8x16_mode="muzai12",
         fallback_font_path=font_8x16,
     )
 
@@ -214,3 +214,27 @@ def test_gray_to_8x16_supersampled_maps_area_to_output_rows() -> None:
     assert glyph[12][1] == 1
     assert glyph[13][0] == 1
     assert glyph[0][0] == 0
+
+
+def test_blit_baseline_preserves_native_pixels_and_clips_to_cell() -> None:
+    mod = rom_patch._load_font_module("font_8x16", "8x16_font.py")
+    source = [[1, 0, 1], [0, 1, 0]]
+    glyph = mod.blit_baseline(source, 3, 2, left=5, top=12, baseline=12)
+    assert glyph[0][5:8] == [1, 0, 1]
+    assert glyph[1][5:8] == [0, 1, 0]
+    assert sum(sum(row) for row in glyph) == 3
+
+    clipped = mod.blit_baseline([[1] * 4], 4, 1, left=7, top=2, baseline=12)
+    assert clipped[10][7] == 1
+    assert clipped[10][:7] == [0] * 7
+
+
+def test_render_8x16_muzai12_renders_native_bitmap_glyphs() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    font = repo / "assets" / "fonts" / "MZPXorig.ttf"
+    if not font.exists():
+        pytest.skip("font asset unavailable")
+    rendered = rom_patch._render_8x16(["继", "续"], font)
+    assert len(rendered) == 2 * 64
+    assert any(rendered[:64])
+    assert any(rendered[64:])

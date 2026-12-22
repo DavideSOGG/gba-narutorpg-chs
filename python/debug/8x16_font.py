@@ -30,6 +30,45 @@ def ft_render_mono(face, ch, px_size=16, cell_size=None):
     return px, w, h
 
 
+def ft_render_mono_metrics(face, ch, px_size=12):
+    """按原生像素尺寸渲染单色字形，并保留基线定位所需的度量。"""
+    face.set_pixel_sizes(0, px_size)
+    face.load_char(ch, freetype.FT_LOAD_RENDER | freetype.FT_LOAD_TARGET_MONO)
+    glyph = face.glyph
+    bmp = glyph.bitmap
+    px = [
+        [
+            (bmp.buffer[y * bmp.pitch + (x >> 3)] >> (7 - (x & 7))) & 1
+            for x in range(bmp.width)
+        ]
+        for y in range(bmp.rows)
+    ]
+    return (
+        px,
+        bmp.width,
+        bmp.rows,
+        glyph.bitmap_left,
+        glyph.bitmap_top,
+        glyph.advance.x / 64,
+    )
+
+
+def blit_baseline(src, sw, sh, left, top, baseline=12, dw=8, dh=16, xoff=0):
+    """按字体基线把单色字形放入目标格，不缩放或重采样笔画。"""
+    dst = [[0] * dw for _ in range(dh)]
+    ox = left + xoff
+    oy = baseline - top
+    for y in range(sh):
+        ty = oy + y
+        if not 0 <= ty < dh:
+            continue
+        for x in range(sw):
+            tx = ox + x
+            if 0 <= tx < dw:
+                dst[ty][tx] = src[y][x]
+    return dst
+
+
 def ft_render_gray(face, ch, px_size=16):
     """按 16px 灰度栅格化字形，返回覆盖度、尺寸及基线定位信息。"""
     face.set_pixel_sizes(0, px_size)

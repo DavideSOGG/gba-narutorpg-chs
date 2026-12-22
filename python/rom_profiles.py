@@ -130,6 +130,13 @@ REV1_FONT_POINTER_8X8_VALUE = 0x080DF1EC
 REV0_HOOK_VALUE_POINTER_8X16 = 0x08476412
 REV0_HOOK_VALUE_POINTER_8X8 = 0x08476F02
 
+# Title-screen BG palette bank 0, colour 5 is the unselected menu text grey.
+# 0x5AD6 is (22, 22, 22) in GBA BGR555 (~#B5B5B5, 2.1:1 on white, too faint
+# for dense 8x8 Chinese glyphs). 0x35AD is (13, 13, 13) (~#6B6B6B, ~5.3:1).
+REV1_TITLE_DIM_TEXT_PALETTE = 0xD0618
+REV1_TITLE_DIM_TEXT_ORIGINAL = 0x5AD6
+REV1_TITLE_DIM_TEXT_IMPROVED = 0x35AD
+
 
 # Rev 1 rewrote seven source strings while keeping the same text bank layout.
 REV1_CHANGED_ORIGINALS: dict[int, str] = {
@@ -267,6 +274,12 @@ def _validate_rev1_sources(rom_data: bytes) -> None:
     for offset in (REV1_LOOKUP_8X16, REV1_LOOKUP_8X8):
         if rom_data[offset : offset + len(REV1_LOOKUP_PREFIX)] != REV1_LOOKUP_PREFIX:
             raise ValueError(f"Unexpected Rev 1 lookup function at 0x{offset:X}")
+    title_grey = struct.unpack_from("<H", rom_data, REV1_TITLE_DIM_TEXT_PALETTE)[0]
+    if title_grey != REV1_TITLE_DIM_TEXT_ORIGINAL:
+        raise ValueError(
+            "Unexpected Rev 1 title text palette at "
+            f"0x{REV1_TITLE_DIM_TEXT_PALETTE:X}: 0x{title_grey:04X}"
+        )
 
 
 def build_memory_patches(
@@ -329,6 +342,11 @@ def build_memory_patches(
     )
 
     return [
+        MemoryPatch(
+            REV1_TITLE_DIM_TEXT_PALETTE,
+            struct.pack("<H", REV1_TITLE_DIM_TEXT_IMPROVED),
+            "Rev 1 title unselected text contrast",
+        ),
         *(
             _write_u32_patch(offset, 0x08000000 | NEW_FONT_BANK_8X16, "Rev 1 8x16 font base")
             for offset in REV1_FONT_POINTER_8X16

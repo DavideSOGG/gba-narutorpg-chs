@@ -25,6 +25,9 @@ from rom_profiles import (
     REV1_LOOKUP_8X16,
     REV1_LOOKUP_8X8,
     REV1_LOOKUP_PREFIX,
+    REV1_TITLE_DIM_TEXT_IMPROVED,
+    REV1_TITLE_DIM_TEXT_ORIGINAL,
+    REV1_TITLE_DIM_TEXT_PALETTE,
     MemoryPatch,
     UnsupportedRomError,
     _rewrite_hook_pointer,
@@ -101,6 +104,9 @@ def _synthetic_rev1_rom() -> bytearray:
         struct.pack_into("<I", rom, offset, REV1_FONT_POINTER_8X8_VALUE)
     for offset in (REV1_LOOKUP_8X16, REV1_LOOKUP_8X8):
         rom[offset : offset + len(REV1_LOOKUP_PREFIX)] = REV1_LOOKUP_PREFIX
+    struct.pack_into(
+        "<H", rom, REV1_TITLE_DIM_TEXT_PALETTE, REV1_TITLE_DIM_TEXT_ORIGINAL
+    )
     return rom
 
 
@@ -127,7 +133,10 @@ def test_build_rev1_memory_patches_relocates_hooks_and_tables() -> None:
     assert relocated_8.count(struct.pack("<I", 0x08000000 | (NEW_MAPPING_TABLE_8X8 + 2))) == 1
     assert NEW_MAPPING_TABLE_8X16 in by_offset
     assert NEW_MAPPING_TABLE_8X8 in by_offset
-    assert len(patches) == 12
+    assert by_offset[REV1_TITLE_DIM_TEXT_PALETTE].data == struct.pack(
+        "<H", REV1_TITLE_DIM_TEXT_IMPROVED
+    )
+    assert len(patches) == 13
 
 
 def test_build_rev1_memory_patches_rejects_bad_sources_or_occupied_space() -> None:
@@ -139,6 +148,11 @@ def test_build_rev1_memory_patches_rejects_bad_sources_or_occupied_space() -> No
     struct.pack_into("<I", bad_pointer, REV1_FONT_POINTER_8X16[0], 0)
     with pytest.raises(ValueError, match="Unexpected Rev 1 8x16 font pointer"):
         build_memory_patches(REV1, bytes(bad_pointer), prepatch)
+
+    bad_palette = _synthetic_rev1_rom()
+    struct.pack_into("<H", bad_palette, REV1_TITLE_DIM_TEXT_PALETTE, 0x7FFF)
+    with pytest.raises(ValueError, match="Unexpected Rev 1 title text palette"):
+        build_memory_patches(REV1, bytes(bad_palette), prepatch)
 
     occupied = _synthetic_rev1_rom()
     occupied[NEW_MAPPING_TABLE_8X16] = 0
