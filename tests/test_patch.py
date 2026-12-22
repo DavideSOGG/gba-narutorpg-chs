@@ -207,6 +207,30 @@ def test_render_8x8_connects_disconnected_strokes_with_9px_guide() -> None:
     assert actual == mod.tile01_to_gba4bpp(expected)
 
 
+def test_render_8x8_applies_only_verified_title_glyph_refinements() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    font_8x8 = repo / "assets" / "fonts" / "fusion-pixel-8px-monospaced-zh_hans.ttf"
+    if not font_8x8.exists():
+        pytest.skip("8x8 font asset unavailable")
+
+    mod = rom_patch._load_font_module("font_8x8", "8x8_font.py")
+    assert set(mod.REFINED_8X8_GLYPHS) == {"始", "删"}
+
+    actual = rom_patch._render_8x8(["始", "删", "续"], font_8x8)
+    for index, char in enumerate(("始", "删")):
+        expected = mod.apply_refined_glyphs(
+            [[0] * 8 for _ in range(8)], char
+        )
+        components = mod._component_ids_8x8(expected)
+        assert max(map(max, components)) + 1 == 2
+        assert actual[index * 0x20 : (index + 1) * 0x20] == mod.tile01_to_gba4bpp(
+            expected
+        )
+
+    unchanged = rom_patch._render_8x8(["续"], font_8x8)
+    assert actual[2 * 0x20 :] == unchanged
+
+
 def test_inject_fonts_rejects_capacity_and_invalid_scale_mode() -> None:
     profile = PROFILES[REV1]
     too_many = ["x"] * (profile_capacity(profile) + 1)

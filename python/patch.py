@@ -103,6 +103,7 @@ def _render_8x8(
         )
         guide_tile = mod.px_to_tile_8x8(guide_px, guide_w, guide_h)
         tile = mod.connect_stroke_fragments(tile, guide_tile)
+        tile = mod.apply_refined_glyphs(tile, char)
         out += mod.tile01_to_gba4bpp(tile)
     return bytes(out)
 
