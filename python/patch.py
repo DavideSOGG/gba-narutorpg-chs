@@ -37,6 +37,7 @@ from rom_profiles import (  # noqa: E402
     resolve_profile,
     validate_text_bank,
 )
+from menu_glyphs import CURATED_8X8_GLYPHS  # noqa: E402
 
 TRANSLATIONS_FILE_PATH = SCRIPT_DIR / "translate" / "translations.json"
 PREPATCH_FILE_PATH = PYTHON_DIR / "prepatch.json"
@@ -92,8 +93,17 @@ def _render_8x8(
 
     out = bytearray()
     for char in chars:
-        px, w, h = _render_glyph(render, primary, fallback, char, "8x8")
-        tile = mod.px_to_tile_8x8(px, w, h)
+        glyph_rows = CURATED_8X8_GLYPHS.get(char)
+        if glyph_rows is None:
+            px, w, h = _render_glyph(render, primary, fallback, char, "8x8")
+            tile = mod.px_to_tile_8x8(px, w, h)
+        else:
+            if len(glyph_rows) != 8 or any(len(row) != 8 for row in glyph_rows):
+                raise ValueError(f"8x8 精修字模必须是 8 行 8 列：{char!r}")
+            tile = [
+                [1 if cell == "#" else 0 for cell in row]
+                for row in glyph_rows
+            ]
         out += mod.tile01_to_gba4bpp(tile)
     return bytes(out)
 

@@ -167,7 +167,7 @@ def test_inject_fonts_writes_shared_mapping_keys_and_nonempty_glyphs() -> None:
     assert struct.unpack_from("<I", rom, profile.count_entry_8x8)[0] == profile.mapping_count_8x8 + 3
 
 
-def test_render_8x8_uses_native_fusion_pixel_tiles() -> None:
+def test_render_8x8_uses_native_fusion_pixel_tiles_for_unoverridden_chars() -> None:
     repo = Path(__file__).resolve().parents[1]
     font_8x8 = repo / "assets" / "fonts" / "fusion-pixel-8px-monospaced-zh_hans.ttf"
     if not font_8x8.exists():
@@ -177,7 +177,7 @@ def test_render_8x8_uses_native_fusion_pixel_tiles() -> None:
 
     mod = rom_patch._load_font_module("font_8x8", "8x8_font.py")
     face = freetype.Face(str(font_8x8))
-    chars = "继续开始删除存档影分身对战"
+    chars = "测试文字"
     actual = rom_patch._render_8x8(list(chars), font_8x8)
 
     for index, char in enumerate(chars):
@@ -188,48 +188,28 @@ def test_render_8x8_uses_native_fusion_pixel_tiles() -> None:
         )
 
 
-def test_title_glyphs_match_upstream_rev0_bitmaps() -> None:
-    """标题菜单的 7x7 点阵必须与上游 Rev 0 diff 中的字模逐像素一致。"""
+def test_title_menu_glyphs_use_curated_8x8_bitmaps() -> None:
+    """标题菜单 13 字使用人工复核的 7x8 点阵，最右一列保留为字距。"""
     repo = Path(__file__).resolve().parents[1]
     font_8x8 = repo / "assets" / "fonts" / "fusion-pixel-8px-monospaced-zh_hans.ttf"
     if not font_8x8.exists():
         pytest.skip("8x8 font asset unavailable")
 
+    from menu_glyphs import CURATED_8X8_GLYPHS, TITLE_MENU_CHARS
+
     mod = rom_patch._load_font_module("font_8x8", "8x8_font.py")
-    expected = {
-        "始": (
-            "..#..#..",
-            "..#..#..",
-            "#####.#.",
-            ".#.####.",
-            ".##.....",
-            "..#####.",
-            "##..###.",
-            "........",
-        ),
-        "删": (
-            ".####.#.",
-            ".##.###.",
-            ".##.###.",
-            "#######.",
-            ".##.#.#.",
-            ".##.#.#.",
-            "#.#.#.#.",
-            "........",
-        ),
-        "影": (
-            ".###..#.",
-            ".#.#.#..",
-            "#####.#.",
-            ".#.#.#..",
-            ".###....",
-            "..#...#.",
-            "#.#.##..",
-            "........",
-        ),
-    }
-    actual = rom_patch._render_8x8(list(expected), font_8x8)
-    for index, rows in enumerate(expected.values()):
+    assert TITLE_MENU_CHARS == "继续开始删除存档影分身对战"
+    assert len(TITLE_MENU_CHARS) == len(set(TITLE_MENU_CHARS)) == 13
+    assert set(CURATED_8X8_GLYPHS) == set(TITLE_MENU_CHARS)
+    for char, rows in CURATED_8X8_GLYPHS.items():
+        assert len(rows) == 8, char
+        assert all(len(row) == 8 and set(row) <= {"#", "."} for row in rows), char
+        assert all(row[-1] == "." for row in rows), char
+        assert any("#" in row for row in rows), char
+
+    actual = rom_patch._render_8x8(list(TITLE_MENU_CHARS), font_8x8)
+    for index, char in enumerate(TITLE_MENU_CHARS):
+        rows = CURATED_8X8_GLYPHS[char]
         tile = [[1 if cell == "#" else 0 for cell in row] for row in rows]
         assert actual[index * 0x20 : (index + 1) * 0x20] == mod.tile01_to_gba4bpp(tile)
 
