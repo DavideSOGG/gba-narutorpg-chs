@@ -167,6 +167,46 @@ def test_inject_fonts_writes_shared_mapping_keys_and_nonempty_glyphs() -> None:
     assert struct.unpack_from("<I", rom, profile.count_entry_8x8)[0] == profile.mapping_count_8x8 + 3
 
 
+def test_connect_stroke_fragments_bridges_only_once() -> None:
+    mod = rom_patch._load_font_module("font_8x8", "8x8_font.py")
+    tile = [[0] * 8 for _ in range(8)]
+    guide = [[0] * 8 for _ in range(8)]
+    for y in range(2, 6):
+        tile[y][2] = 1
+        tile[y][4] = 1
+        guide[y][3] = 1
+    guide[1][1] = 1
+
+    result = mod.connect_stroke_fragments(tile, guide)
+
+    assert result[3][3] == 1
+    assert sum(map(sum, result)) == 9
+    assert tile[3][3] == 0
+    assert result[1][1] == 0
+
+
+def test_render_8x8_connects_disconnected_strokes_with_9px_guide() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    font_8x8 = repo / "assets" / "fonts" / "fusion-pixel-8px-monospaced-zh_hans.ttf"
+    if not font_8x8.exists():
+        pytest.skip("8x8 font asset unavailable")
+
+    import freetype
+
+    mod = rom_patch._load_font_module("font_8x8", "8x8_font.py")
+    face = freetype.Face(str(font_8x8))
+    px8, w8, h8 = mod.ft_render_mono(face, "续", px_size=8)
+    px9, w9, h9 = mod.ft_render_mono(face, "续", px_size=9)
+    tile8 = mod.px_to_tile_8x8(px8, w8, h8)
+    tile9 = mod.px_to_tile_8x8(px9, w9, h9)
+    expected = mod.connect_stroke_fragments(tile8, tile9)
+
+    actual = rom_patch._render_8x8(["续"], font_8x8)
+
+    assert expected != tile8
+    assert actual == mod.tile01_to_gba4bpp(expected)
+
+
 def test_inject_fonts_rejects_capacity_and_invalid_scale_mode() -> None:
     profile = PROFILES[REV1]
     too_many = ["x"] * (profile_capacity(profile) + 1)

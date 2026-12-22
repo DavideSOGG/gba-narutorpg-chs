@@ -45,6 +45,70 @@ def px_to_tile_8x8(px, w, h):
         return px
     return blit_center(px, w, h, 8, 8)
 
+
+_NEIGHBOR_OFFSETS_8 = (
+    (-1, -1), (0, -1), (1, -1),
+    (-1, 0),            (1, 0),
+    (-1, 1),  (0, 1),  (1, 1),
+)
+
+
+def _component_ids_8x8(tile01):
+    """返回 8x8 字模中每个墨点所属的八邻域连通分量编号。"""
+    component_ids = [[-1] * 8 for _ in range(8)]
+    component = 0
+    for y in range(8):
+        for x in range(8):
+            if not tile01[y][x] or component_ids[y][x] != -1:
+                continue
+            stack = [(x, y)]
+            component_ids[y][x] = component
+            while stack:
+                px, py = stack.pop()
+                for dx, dy in _NEIGHBOR_OFFSETS_8:
+                    nx, ny = px + dx, py + dy
+                    if not (0 <= nx < 8 and 0 <= ny < 8):
+                        continue
+                    if tile01[ny][nx] and component_ids[ny][nx] == -1:
+                        component_ids[ny][nx] = component
+                        stack.append((nx, ny))
+            component += 1
+    return component_ids
+
+
+def connect_stroke_fragments(tile01, guide_tile01):
+    """用 9px 参考字模，以最少像素连接 8px 字模中的断笔。
+
+    每次只补一个参考字模中存在、且同时邻接至少两个不同连通分量的像素。
+    补上后立即重算连通分量，因此同一处缺口不会继续被填满或整段加粗。
+    """
+    result = [row[:] for row in tile01]
+    while True:
+        component_ids = _component_ids_8x8(result)
+        candidates = []
+        for y in range(8):
+            for x in range(8):
+                if result[y][x] or not guide_tile01[y][x]:
+                    continue
+                neighbors = []
+                for dx, dy in _NEIGHBOR_OFFSETS_8:
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < 8 and 0 <= ny < 8 and result[ny][nx]:
+                        neighbors.append((nx, ny))
+                if len({component_ids[ny][nx] for nx, ny in neighbors}) < 2:
+                    continue
+                opposite_gap = (
+                    x > 0 and x < 7 and result[y][x - 1] and result[y][x + 1]
+                ) or (
+                    y > 0 and y < 7 and result[y - 1][x] and result[y + 1][x]
+                )
+                # 优先选择邻接笔画更多、可沿直线接上的像素；其余按行列排序保证稳定。
+                candidates.append((-len(neighbors), -int(opposite_gap), y, x))
+        if not candidates:
+            return result
+        _, _, y, x = min(candidates)
+        result[y][x] = 1
+
 def tile01_to_gba4bpp(tile01, ink=3, bg=BG):
     # 强制保证在 0..15
     ink &= 0xF

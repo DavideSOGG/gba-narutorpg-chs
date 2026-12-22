@@ -90,10 +90,19 @@ def _render_8x8(
     def render(face: Any, char: str) -> tuple[Any, ...]:
         return mod.ft_render_mono(face, char, px_size=8)
 
+    def render_guide(face: Any, char: str) -> tuple[Any, ...]:
+        return mod.ft_render_mono(face, char, px_size=9)
+
     out = bytearray()
     for char in chars:
         px, w, h = _render_glyph(render, primary, fallback, char, "8x8")
         tile = mod.px_to_tile_8x8(px, w, h)
+        # 9px 字形只作为候选掩码，最终仍由 8px 字模和最小补笔规则决定。
+        guide_px, guide_w, guide_h = _render_glyph(
+            render_guide, primary, fallback, char, "8x8 参考字模"
+        )
+        guide_tile = mod.px_to_tile_8x8(guide_px, guide_w, guide_h)
+        tile = mod.connect_stroke_fragments(tile, guide_tile)
         out += mod.tile01_to_gba4bpp(tile)
     return bytes(out)
 
